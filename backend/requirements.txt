@@ -1,3 +1,4 @@
 python-dotenv
 pydantic
 pytest
+google-genai<3.0.0

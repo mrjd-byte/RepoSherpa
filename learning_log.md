@@ -19,6 +19,7 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 | **python-dotenv** | 1.2.4 | Loads local configuration & API credentials from `.env` files | **Installed** |
 | **pydantic** | 2.14.2 | Data validation, agent state schema modeling, and tool call serialization | **Installed** |
 | **pytest** | 9.2.0 | Test runner and assertion framework for agent unit and integration tests | **Installed** |
+| **google-genai** | 2.34.0 | Official Google Gen AI SDK for Gemini models (pinned `<3.0.0`) | **Installed** |
 
 ### Planned Technologies (Not Yet Installed / Implemented)
 
@@ -27,7 +28,6 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 | **FastAPI** | High-performance asynchronous REST and streaming API layer | *Planned (Milestone 5)* |
 | **Uvicorn** | ASGI web server implementation for FastAPI | *Planned (Milestone 5)* |
 | **Tree-sitter** | Concrete syntax tree (CST) and abstract syntax tree (AST) multi-language parsing | *Planned (Milestone 2)* |
-| **LLM Provider API / HTTP Client** | Probabilistic reasoning, plan generation, and tool-call selection | *Planned (Milestone 3)* |
 | **SQLite (sqlite3)** | Persistent session storage, query history, and execution trace logging | *Planned (Milestone 4)* |
 | **React + Tailwind CSS** | Interactive web client for dialogue, trace visualization, and code citations | *Planned (Milestone 6)* |
 
@@ -63,15 +63,24 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - Enforced rejection of unknown tools, missing required arguments, and unexpected arguments without invocation.
   - Isolated runtime execution errors within try/except boundary, returning structured failure results rather than crashing.
   - Created unit test suite `backend/tests/test_tool_executor.py` (9 tests, 100% pass rate).
-- [ ] **Phase 1, Step 3: Agent Context Management & Token Windowing** *(Planned)*
+- [x] **Phase 1, Step 3A: Gemini LLM Client Integration** *(Completed: 2026-11-04)*
+  - Installed official `google-genai` SDK (<3.0.0, v2.34.0) inside `backend/.venv`.
+  - Configured `backend/.env.example` with `GEMINI_API_KEY` and `GEMINI_MODEL=gemini-3.8-flash`.
+  - Implemented `GeminiClient` in `backend/app/llm/client.py` with normalized `GeminiResponse` output.
+  - Provided separate live connection test in `backend/scripts/test_gemini_connection.py`.
+  - Created unit test suite `backend/tests/test_gemini_client.py` using mocking (9 tests, 100% pass rate; 32 total project tests).
+- [ ] **Phase 1, Step 3B: Gemini Manual Function Calling & Schema Generation** *(Planned)*
+  - Format ToolRegistry schemas into Gemini tool definitions.
+  - Handle manual function call response parsing without automatic SDK execution.
+- [ ] **Phase 1, Step 4: Agent Context Management & Token Windowing** *(Planned)*
   - Model context assembly, system prompts, and token budget strategies.
-- [ ] **Phase 1, Step 4: Autonomous Agent Controller Loop** *(Planned)*
+- [ ] **Phase 1, Step 5: Autonomous Agent Controller Loop** *(Planned)*
   - Implement native Python observe-orient-decide-act loop with halt condition evaluation.
 - [ ] **Milestone 2: Repository Intelligence Layer & Tree-sitter Parser** *(Planned)*
   - Multi-language AST parsing and node extraction.
   - Symbol search, function outline generation, and line-level reference extraction.
-- [ ] **Milestone 3: External LLM Integration & Structured Tool Protocols** *(Planned)*
-  - Provider-agnostic LLM client wrapper with structured tool definition generation.
+- [ ] **Milestone 3: Structured Query & Citation Protocol** *(Planned)*
+  - Grounded code citation synthesis with exact file and line coordinates.
 - [ ] **Milestone 4: Persistent SQLite Storage Layer** *(Planned)*
   - Session models, execution traces, and query history storage.
 - [ ] **Milestone 5: FastAPI Routes & Streaming Endpoints** *(Planned)*
@@ -119,20 +128,20 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **What it means**: A data modeling and validation library that parses standard Python type annotations at runtime to enforce strict schema boundaries, type coercion, and immutability.
 - **Why it is needed in RepoSherpa**: Autonomous agents are vulnerable to unpredictable LLM outputs (e.g., malformed JSON, missing tool parameters, unexpected type casting). Pydantic allows RepoSherpa to define strongly typed schemas for agent execution states, investigation history, and tool invocation payloads.
 - **How it works internally**: Pydantic's core is implemented in Rust (`pydantic-core`), providing microsecond-level serialization and validation performance. It parses incoming dictionaries against declared `BaseModel` attributes, automatically validating constraints and generating schema definitions (JSON Schema) that can be passed directly to LLM tool definitions.
-- **How we plan to implement it**: `backend/app/agent/state.py`, `backend/app/tools/registry.py`, and `backend/app/tools/executor.py` use Pydantic models to represent step records, tool specifications, execution results, and agent memory state before passing them to the execution loop.
-- **Important technical observations**: Using Pydantic enables bidirectional safety: validating LLM tool calls coming into the agent, and generating accurate OpenAI-compatible function calling schemas going out to the model.
+- **How we plan to implement it**: `backend/app/agent/state.py`, `backend/app/tools/registry.py`, `backend/app/tools/executor.py`, and `backend/app/llm/client.py` use Pydantic models to represent step records, tool specifications, execution results, LLM responses, and agent memory state.
+- **Important technical observations**: Using Pydantic enables bidirectional safety: validating LLM tool calls coming into the agent, and generating accurate OpenAI/Gemini-compatible function calling schemas going out to the model.
 
 ### 6. Automated Testing Framework with Pytest
 - **What it means**: An idiomatic, extensible Python testing framework supporting simple assertions, test discovery, fixtures, and parameterized testing without the boilerplate of standard `unittest`.
 - **Why it is needed in RepoSherpa**: Building an autonomous agent loop and code parsing pipeline requires rigorous regression testing. Every state transition, tool execution guard, context truncation logic, and AST query must be testable deterministically without calling expensive live LLM endpoints.
 - **How it works internally**: Pytest traverses project folders matching `test_*.py` or `*_test.py` files, rewrites assert statements using AST introspection to provide detailed inspection of failed assertions, and uses dependency injection for fixtures.
 - **How we plan to implement it**: `backend/tests/` houses unit tests for the agent state machine, tool executors, and repository parsing modules, executed via the virtual environment's `pytest` runner.
-- **Important technical observations**: Keeping Pytest installed early ensures that test-driven development can be practiced as soon as we implement `state.py` and `controller.py`.
+- **Important technical observations**: Keeping Pytest installed early ensures that test-driven development can be practiced as each component is implemented.
 
 ### 7. Minimalist Dependency Scaffolding (Just-In-Time Dependencies)
 - **What it means**: The discipline of only installing packages when an immediate, verified architectural need exists, rather than importing broad, speculative frameworks upfront.
 - **Why it is needed in RepoSherpa**: Prematurely adding libraries like LangChain, LangGraph, ChromaDB, or heavy vector engines introduces massive dependency graphs (often 100+ transitive packages), slows environment builds, obfuscates execution tracing, and commits the project to framework opinions before the fundamental agent mechanics are mastered.
-- **How we implemented it**: Restricted Phase 1 dependencies to only three packages: `python-dotenv`, `pydantic`, and `pytest`.
+- **How we implemented it**: Restricted Phase 1 dependencies to only essential packages: `python-dotenv`, `pydantic`, `pytest`, and `google-genai`.
 - **Important technical observations**: Fewer dependencies mean faster CI/CD runs, zero unneeded binary compilations, easier debugging, and full understanding of every line of code running in the agent loop.
 
 ### 8. Agent State in Autonomous Systems
@@ -191,6 +200,41 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **How we implemented it**: Unknown tool names are rejected immediately, and execution is strictly limited to `tool.func(**arguments)`.
 - **Important technical observations**: Hardening the execution boundary early prevents vulnerabilities as more complex AST and filesystem tools are added.
 
+### 16. LLM Client Abstraction and Provider Encapsulation
+- **What it means**: Isolating all provider-specific SDK calls, HTTP configurations, and authentication details into a dedicated module rather than leaking vendor classes across the agent engine.
+- **Why it is needed in RepoSherpa**: If Google Gen AI imports or response formats permeate `AgentState` or `ToolExecutor`, switching providers or upgrading SDK versions would require rewriting the entire codebase.
+- **How it works internally**: `GeminiClient` wraps `genai.Client`, translates inputs into SDK calls, handles API exceptions, and normalizes the response into a predictable Pydantic `GeminiResponse`.
+- **How we implemented it**: Implemented in `backend/app/llm/client.py`, keeping all `google.genai` dependencies self-contained.
+- **Important technical observations**: Decoupling enables easy testing through mocking without making expensive or brittle live API calls during CI/CD.
+
+### 17. Official Google Gen AI SDK (`google-genai`) vs. Legacy Libraries
+- **What it means**: The unified Python client library (`google-genai`) released by Google to supersede the legacy `google-generativeai` package, offering a standardized `Client` pattern across Gemini developer APIs and Vertex AI.
+- **Why it is needed in RepoSherpa**: Provides direct, low-latency access to the Gemini 3.8 and 2.5 families with structured generation, function calling protocols, and modern Python typing.
+- **How it works internally**: Organizes operations under sub-namespaces (such as `client.models.generate_content`) backed by HTTPX and HTTP/2 transport.
+- **How we implemented it**: Installed `google-genai<3.0.0` (version 2.34.0) in `backend/.venv` and pinned it in `backend/requirements.txt`.
+- **Important technical observations**: Version pinned below 3.0.0 to maintain long-term stability and compatibility.
+
+### 18. Credential Hygiene via Environment Variables & `.env`
+- **What it means**: Injecting sensitive secrets (API keys) at runtime from OS environment variables or local `.env` files rather than hardcoding them into source code or test fixtures.
+- **Why it is needed in RepoSherpa**: RepoSherpa is open source / public repository material. Committing an API key to git causes credential leakage and immediate revocation.
+- **How it works internally**: `.env` is listed in `.gitignore` (with `!.env.example` explicitly kept), and `python-dotenv` loads key-value pairs into `os.environ` on demand.
+- **How we implemented it**: Configured `GEMINI_API_KEY=` in `backend/.env.example` and verified `.gitignore` rules prevent `.env` commits.
+- **Important technical observations**: The client raises a clean `GeminiConfigError` if the key is missing, directing developers to setup instructions without ever echoing secrets.
+
+### 19. Separation of Mocked Unit Tests and Live Connection Verification
+- **What it means**: Writing deterministic unit tests that mock external network calls, complemented by a distinct, opt-in script for verifying live connectivity.
+- **Why it is needed in RepoSherpa**: Unit tests must run fast (sub-second), offline, deterministically, and without consuming API quotas or failing on rate limits. Live connection tests, conversely, ensure that network paths, authentication tokens, and provider endpoints actually function end-to-end.
+- **How it works internally**: Pytest runs `test_gemini_client.py` using `unittest.mock.MagicMock` and `patch`. Live testing is decoupled into `backend/scripts/test_gemini_connection.py`.
+- **How we implemented it**: Created 9 mocked tests in `backend/tests/test_gemini_client.py` and a standalone CLI script in `backend/scripts/test_gemini_connection.py`.
+- **Important technical observations**: The connection script safely checks if the API key exists before attempting calls, ensuring zero unintended failures when run unconfigured.
+
+### 20. Manual Function Calling Protocol in Autonomous Agents
+- **What it means**: Having the LLM output structured JSON requests for tool calls, while the Python host application retains complete control over validating, approving, and executing those calls via its own `ToolExecutor`.
+- **Why it is needed in RepoSherpa**: Automatic function calling mechanisms in high-level SDKs execute functions inside the client wrapper without host oversight. RepoSherpa requires full control over step iteration budgeting, state mutation in `AgentState`, security checks, and AST logging.
+- **How it works internally**: The client will pass tool schemas to the model; when the model returns a tool invocation request, RepoSherpa dispatches it via `ToolExecutor` and appends the result to `AgentState.observations`.
+- **How we plan to implement it**: Implemented in upcoming Step 3B, keeping the model as a pure decision engine and our Python engine as the deterministic executor.
+- **Important technical observations**: Never pass arbitrary Python callables to third-party SDKs for automatic execution.
+
 ---
 
 ## Architectural Decisions
@@ -230,10 +274,10 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - *IDE Compatibility*: Modern editors (VS Code, Antigravity IDE, PyCharm) automatically detect `.venv` in the workspace or backend subfolder.
   - *Clean Deployment*: Makes packaging and CI reproduction trivial through `pip install -r requirements.txt`.
 
-### 6. Minimal Baseline Dependencies (`python-dotenv`, `pydantic`, `pytest`)
-- **Decision**: Restrict initial installation strictly to `python-dotenv`, `pydantic`, and `pytest`.
+### 6. Minimal Baseline Dependencies (`python-dotenv`, `pydantic`, `pytest`, `google-genai`)
+- **Decision**: Restrict initial installation strictly to `python-dotenv`, `pydantic`, `pytest`, and `google-genai`.
 - **Reasoning**:
-  - *Purpose-Driven Engineering*: Every dependency must justify its presence. We need environment configuration (`python-dotenv`), schema modeling for agent state (`pydantic`), and a testing suite (`pytest`). All other libraries (FastAPI, Tree-sitter, HTTP clients) will be introduced in subsequent steps when their implementations begin.
+  - *Purpose-Driven Engineering*: Every dependency must justify its presence. We need environment configuration (`python-dotenv`), schema modeling for agent state (`pydantic`), a testing suite (`pytest`), and the official Gemini client (`google-genai`). All other libraries will be introduced in subsequent steps when their implementations begin.
 
 ### 7. Explicit Lifecycle Status via `AgentStatus` String Enum
 - **Decision**: Define agent operational status as a subclass of `(str, Enum)` with values `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`.
@@ -252,6 +296,18 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **Reasoning**:
   - *Agent Loop Resilience*: Protects the agent loop from crashing on malformed LLM outputs while giving the model explicit error text to correct its arguments in the subsequent step.
   - *Current Scope*: Python callable signature validation is fully implemented. Full JSON Schema validation against `parameter_schema` is explicitly deferred to when LLM integration is introduced.
+
+### 10. Manual Function Calling Architecture
+- **Decision**: Explicitly bypass the SDK's automatic function execution in favor of manual tool request extraction and dispatching through `ToolExecutor`.
+- **Reasoning**:
+  - *Control & Safety*: RepoSherpa must mediate every tool execution, log steps into `AgentState.observations`, check iteration budgets, and prevent unauthorized system access.
+  - *Decoupling*: Keeps LLM prompting completely decoupled from Python callable bindings.
+
+### 11. Decoupled Live Connection Script
+- **Decision**: Keep live API calls completely out of `pytest` test suites, providing `backend/scripts/test_gemini_connection.py` for user-directed verification.
+- **Reasoning**:
+  - Prevents CI/CD pipelines and local test runs from requiring active network connections or valid paid API keys.
+  - Avoids quota consumption or accidental credential exposure during testing.
 
 ---
 
@@ -367,7 +423,7 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - Signature validation with `inspect.signature` checking parameter bounds, required arguments, and unexpected inputs before invocation.
   - Enforced runtime isolation: catches any exceptions thrown by tool callables, returning a structured failure result instead of allowing the application to crash.
   - Exported `ToolExecutionResult` and `ToolExecutor` in `backend/app/tools/__init__.py`.
-  - Created unit test suite `backend/tests/test_tool_executor.py` (9 tests, all passing; 23 total passing project tests).
+  - Created unit test suite `backend/tests/test_tool_executor.py` with 9 passing tests (23 total passing project tests).
 - **Files created or modified**:
   - `backend/app/tools/executor.py` (created)
   - `backend/app/tools/__init__.py` (modified: exported `ToolExecutionResult` and `ToolExecutor`)
@@ -381,6 +437,36 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - Validated all 9 test scenarios with 100% pass rate.
 - **Key takeaways**:
   - Encapsulating execution errors into typed result models provides the autonomous agent loop with the resilience needed to self-correct during exploration.
+
+### Milestone 5: Phase 1, Step 3A — Gemini LLM Client Integration
+- **Date**: 2026-11-04
+- **What was implemented**:
+  - Installed official `google-genai` SDK (`<3.0.0`, version 2.34.0) inside `backend/.venv` and pinned it in `backend/requirements.txt`.
+  - Updated `backend/.env.example` with `GEMINI_API_KEY=` and `GEMINI_MODEL=gemini-3.8-flash`.
+  - Created `backend/app/llm/client.py` implementing `GeminiClient` and `GeminiResponse` model.
+  - Configured graceful error handling with `GeminiConfigError` for missing API keys and `GeminiClientError` for API communication issues.
+  - Created standalone live verification script `backend/scripts/test_gemini_connection.py` that safely inspects API keys without exposing secrets.
+  - Exported client symbols in `backend/app/llm/__init__.py`.
+  - Created mocked unit test suite `backend/tests/test_gemini_client.py` (9 tests, 100% pass rate; 32 total passing project tests).
+- **Files created or modified**:
+  - `backend/requirements.txt` (modified: added `google-genai<3.0.0`)
+  - `backend/.env.example` (modified: added `GEMINI_API_KEY` and `GEMINI_MODEL`)
+  - `backend/app/llm/client.py` (created)
+  - `backend/app/llm/__init__.py` (modified: exported `GeminiClient`, `GeminiResponse`, etc.)
+  - `backend/scripts/test_gemini_connection.py` (created)
+  - `backend/tests/test_gemini_client.py` (created)
+  - `learning_log.md` (modified)
+- **How it works**:
+  - Encapsulates `google-genai` SDK interactions behind `GeminiClient.generate_text()`.
+  - Resolves configuration from `os.environ` via `dotenv.load_dotenv()`.
+  - Formats responses into `GeminiResponse(text=..., model=...)`.
+  - Bypasses automatic tool execution in favor of manual function calling in future steps.
+- **Problems encountered**:
+  - None during implementation or testing.
+- **How those problems were resolved**:
+  - Mocked SDK calls in unit tests so test runs remain offline, deterministic, and fast.
+- **Key takeaways**:
+  - Isolating third-party LLM clients protects the core agent engine from SDK churn and maintains clean architectural boundaries.
 
 ---
 
@@ -401,3 +487,6 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 5. **Full JSON Schema Validation**:
    - *Question*: When and how should full JSON Schema validation (checking types, patterns, nested structures) be applied to tool arguments?
    - *Consideration*: Introduce full JSON Schema validation when integrating external LLM function call responses in Milestone 3, building upon the existing signature validation foundation.
+6. **Gemini Streaming Generation Support**:
+   - *Question*: How should token streaming be integrated into the client for real-time frontend streaming?
+   - *Consideration*: Expose an async generator `generate_text_stream()` on `GeminiClient` when building FastAPI SSE endpoints in Milestone 5.
