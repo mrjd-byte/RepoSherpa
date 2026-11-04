@@ -51,11 +51,16 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - Implemented `AgentState` Pydantic model (`session_id`, `repository_id`, `user_query`, `observations`, `tool_history`, `iteration`, `status`, `final_answer`).
   - Enforced mutable list isolation with `Field(default_factory=list)`.
   - Added unit test suite `backend/tests/test_agent_state.py` (7 tests, 100% pass rate).
-- [ ] **Phase 1, Step 2B: Agent Context Management & Token Windowing** *(Planned)*
-  - Model context assembly, system prompts, and token budget strategies.
+- [x] **Phase 1, Step 2B: Design and Implement Tool Registry** *(Completed: 2026-11-04)*
+  - Implemented `Tool` Pydantic model (`name`, `description`, `parameter_schema`, `func`) with validation.
+  - Implemented `ToolRegistry` maintaining catalogue of tools with unique naming, lookup, and listing.
+  - Enforced decoupling between tool registration and tool execution.
+  - Added unit test suite `backend/tests/test_tool_registry.py` (7 tests, 100% pass rate).
 - [ ] **Phase 1, Step 3: Tool Execution & Dispatch Mechanism** *(Planned)*
-  - Define tool invocation protocols, error handling boundaries, and execution results.
-- [ ] **Phase 1, Step 4: Autonomous Agent Controller Loop** *(Planned)*
+  - Implement tool invocation protocols, error handling boundaries, and structured execution observations.
+- [ ] **Phase 1, Step 4: Agent Context Management & Token Windowing** *(Planned)*
+  - Model context assembly, system prompts, and token budget strategies.
+- [ ] **Phase 1, Step 5: Autonomous Agent Controller Loop** *(Planned)*
   - Implement native Python observe-orient-decide-act loop with halt condition evaluation.
 - [ ] **Milestone 2: Repository Intelligence Layer & Tree-sitter Parser** *(Planned)*
   - Multi-language AST parsing and node extraction.
@@ -109,7 +114,7 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **What it means**: A data modeling and validation library that parses standard Python type annotations at runtime to enforce strict schema boundaries, type coercion, and immutability.
 - **Why it is needed in RepoSherpa**: Autonomous agents are vulnerable to unpredictable LLM outputs (e.g., malformed JSON, missing tool parameters, unexpected type casting). Pydantic allows RepoSherpa to define strongly typed schemas for agent execution states, investigation history, and tool invocation payloads.
 - **How it works internally**: Pydantic's core is implemented in Rust (`pydantic-core`), providing microsecond-level serialization and validation performance. It parses incoming dictionaries against declared `BaseModel` attributes, automatically validating constraints and generating schema definitions (JSON Schema) that can be passed directly to LLM tool definitions.
-- **How we plan to implement it**: `backend/app/agent/state.py` and `backend/app/agent/context.py` use Pydantic models to represent step records, tool call requests, code observations, and agent memory state before passing them to the execution loop.
+- **How we plan to implement it**: `backend/app/agent/state.py` and `backend/app/tools/registry.py` use Pydantic models to represent step records, tool call requests, code observations, and agent memory state before passing them to the execution loop.
 - **Important technical observations**: Using Pydantic enables bidirectional safety: validating LLM tool calls coming into the agent, and generating accurate OpenAI-compatible function calling schemas going out to the model.
 
 ### 6. Automated Testing Framework with Pytest
@@ -138,6 +143,27 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **How it works internally**: Pydantic's `Field(default_factory=list)` calls `list()` freshly every time a new `AgentState` object is instantiated, guaranteeing instance isolation.
 - **How we implemented it**: Applied `Field(default_factory=list)` to `observations` and `tool_history`.
 - **Important technical observations**: Verified through unit tests that appending items to one session's observations does not alter another session's observations list.
+
+### 10. Tool Registry and Catalogue Pattern in Autonomous Agents
+- **What it means**: A centralized, structured registry that maintains the inventory of capabilities (tools) available to the agent, capturing metadata (unique name, natural language description, argument schema) and mapping them to their corresponding Python callables.
+- **Why it is needed in RepoSherpa**: An autonomous agent cannot reason about codebase actions without knowing what capabilities exist. The registry provides a single source of truth for all tools that can be exposed to the LLM and subsequently dispatched.
+- **How it works internally**: Stores `Tool` instances keyed by unique tool names in an internal dictionary. Provides lookup, uniqueness checks, and listing methods without executing any tools.
+- **How we implemented it**: Implemented in `backend/app/tools/registry.py` with `Tool` and `ToolRegistry`.
+- **Important technical observations**: Decoupling tool registration from tool execution ensures that catalog management is passive, safe, and free from unintended side effects during system initialization or model prompting.
+
+### 11. Decoupling Tool Registration from Tool Execution
+- **What it means**: The strict architectural boundary separating the declaration and cataloging of a tool from its runtime invocation, argument parsing, error trapping, and side-effect handling.
+- **Why it is needed in RepoSherpa**: When building prompts or selecting tools, the agent engine frequently reads tool metadata (names, schemas, descriptions). If registration or listing triggered code execution, the system could introduce unintended side effects, security holes, or network calls before the agent even decides to act.
+- **How it works internally**: The `ToolRegistry` treats `func` as an uncalled callable reference. Invocation is strictly relegated to the Agent Tool Executor (`backend/app/agent/executor.py`).
+- **How we implemented it**: Designed `ToolRegistry` methods (`register`, `get`, `list_tools`) to operate solely as dictionary lookups, confirmed via unit tests ensuring zero invocations.
+- **Important technical observations**: Allows the LLM prompt generator to inspect tool schemas across hundreds of tools without invoking or binding them prematurely.
+
+### 12. Exposing Tool Schemas and Descriptions to LLMs
+- **What it means**: Translating Python function signatures and Pydantic parameter definitions into provider-compatible JSON Schema specifications that an LLM can parse and generate structured arguments for.
+- **Why it is needed in RepoSherpa**: Modern LLM APIs (OpenAI function calling, Anthropic tool use, Gemini tools) require tools to be declared in a specific format (`name`, `description`, `parameters: {type: 'object', properties: ...}`). The Tool Registry stores this metadata so the external LLM layer can serialize it without touching implementation code.
+- **How it works internally**: Each `Tool` carries a `description` explaining its semantic purpose and a `parameter_schema` defining the JSON Schema for required and optional arguments.
+- **How we plan to implement it**: The LLM integration layer will iterate over `registry.list_tools()` and format each tool's name, description, and parameter_schema into the provider's exact payload structure.
+- **Important technical observations**: Precise tool descriptions are critical for autonomous agents; vague descriptions cause the LLM to choose the wrong tool or guess invalid argument shapes.
 
 ---
 
@@ -188,6 +214,12 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **Reasoning**:
   - *Validation*: Rejects arbitrary string statuses at runtime.
   - *Serialization*: Subclassing `str` ensures seamless JSON serialization and clean interoperability with FastAPI endpoints and SQLite without custom encoders.
+
+### 8. Dedicated Passive Tool Registry without Execution Logic
+- **Decision**: Keep `ToolRegistry` purely as an in-memory catalogue of `Tool` objects, strictly delegating execution to the `AgentExecutor`.
+- **Reasoning**:
+  - *Single Responsibility Principle*: The registry only tracks availability, uniqueness, and schemas. Error boundaries, timeouts, and observation capture belong in the execution layer.
+  - *Safe Inspection*: Enables prompt builders and API layers to introspect tools and schemas without running arbitrary code.
 
 ---
 
@@ -271,6 +303,29 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - Executed tests using the virtual environment's pytest binary with `PYTHONPATH=backend`.
 - **Key takeaways**:
   - Modeling the state explicitly before implementing controllers or executors ensures clear contracts and prevents mutable default reference bugs.
+
+### Milestone 3: Phase 1, Step 2B — Design and Implement Tool Registry
+- **Date**: 2026-11-04
+- **What was implemented**:
+  - Implemented `Tool` Pydantic model (`name`, `description`, `parameter_schema`, `func`) with validation in `backend/app/tools/registry.py`.
+  - Implemented `ToolRegistry` class supporting `register()`, `get()`, `get_tool()`, `list_tools()`, `list_tool_names()`, duplicate rejection, and absence handling.
+  - Exported symbols in `backend/app/tools/__init__.py`.
+  - Created unit test suite `backend/tests/test_tool_registry.py` (7 tests, all passing).
+- **Files created or modified**:
+  - `backend/app/tools/registry.py` (created)
+  - `backend/app/tools/__init__.py` (modified: exported `Tool` and `ToolRegistry`)
+  - `backend/tests/test_tool_registry.py` (created)
+  - `learning_log.md` (modified: documented Tool Registry concepts, decisions, and log)
+- **How it works**:
+  - Acts as an in-memory inventory of tools available to RepoSherpa.
+  - Prevents duplicate tool names via `ValueError`.
+  - Does not invoke the underlying callables, preserving total passivity during registration and metadata retrieval.
+- **Problems encountered**:
+  - None.
+- **How those problems were resolved**:
+  - Verified test suite with virtual environment pytest runner (14 total passing tests).
+- **Key takeaways**:
+  - Separating tool declaration (the registry) from tool dispatch/execution (the executor) keeps the catalog passive, safe, and testable in isolation.
 
 ---
 
