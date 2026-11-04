@@ -28,7 +28,7 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 | **Uvicorn** | ASGI web server implementation for FastAPI | *Planned (Milestone 5)* |
 | **Tree-sitter** | Concrete syntax tree (CST) and abstract syntax tree (AST) multi-language parsing | *Planned (Milestone 2)* |
 | **LLM Provider API / HTTP Client** | Probabilistic reasoning, plan generation, and tool-call selection | *Planned (Milestone 3)* |
-| **SQLite (sqlite3)** | Persistent session storage, query history, and execution trace logging | *Planned (Milestone 1 Core Storage)* |
+| **SQLite (sqlite3)** | Persistent session storage, query history, and execution trace logging | *Planned (Milestone 4)* |
 | **React + Tailwind CSS** | Interactive web client for dialogue, trace visualization, and code citations | *Planned (Milestone 6)* |
 
 ---
@@ -46,9 +46,13 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - Updated `backend/requirements.txt` to reflect the active dependency baseline.
   - Updated `.gitignore` to explicitly ignore `backend/.venv/` while keeping `.env.example` tracked.
   - Scaffolded initial agent engine files with module docstrings: `controller.py`, `state.py`, `executor.py`, `context.py`.
-- [ ] **Phase 1, Step 2: Agent State & Context Schema Modeling** *(Planned)*
-  - Model agent execution states, investigation goals, intermediate observations, and history with Pydantic.
-  - Define context window management and token budget abstractions.
+- [x] **Phase 1, Step 2A: Implement Agent State Model** *(Completed: 2026-11-04)*
+  - Implemented `AgentStatus` enum (`PENDING`, `RUNNING`, `COMPLETED`, `FAILED`).
+  - Implemented `AgentState` Pydantic model (`session_id`, `repository_id`, `user_query`, `observations`, `tool_history`, `iteration`, `status`, `final_answer`).
+  - Enforced mutable list isolation with `Field(default_factory=list)`.
+  - Added unit test suite `backend/tests/test_agent_state.py` (7 tests, 100% pass rate).
+- [ ] **Phase 1, Step 2B: Agent Context Management & Token Windowing** *(Planned)*
+  - Model context assembly, system prompts, and token budget strategies.
 - [ ] **Phase 1, Step 3: Tool Execution & Dispatch Mechanism** *(Planned)*
   - Define tool invocation protocols, error handling boundaries, and execution results.
 - [ ] **Phase 1, Step 4: Autonomous Agent Controller Loop** *(Planned)*
@@ -105,21 +109,35 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **What it means**: A data modeling and validation library that parses standard Python type annotations at runtime to enforce strict schema boundaries, type coercion, and immutability.
 - **Why it is needed in RepoSherpa**: Autonomous agents are vulnerable to unpredictable LLM outputs (e.g., malformed JSON, missing tool parameters, unexpected type casting). Pydantic allows RepoSherpa to define strongly typed schemas for agent execution states, investigation history, and tool invocation payloads.
 - **How it works internally**: Pydantic's core is implemented in Rust (`pydantic-core`), providing microsecond-level serialization and validation performance. It parses incoming dictionaries against declared `BaseModel` attributes, automatically validating constraints and generating schema definitions (JSON Schema) that can be passed directly to LLM tool definitions.
-- **How we plan to implement it**: `backend/app/agent/state.py` and `backend/app/agent/context.py` will use Pydantic models to represent step records, tool call requests, code observations, and agent memory state before passing them to the execution loop.
+- **How we plan to implement it**: `backend/app/agent/state.py` and `backend/app/agent/context.py` use Pydantic models to represent step records, tool call requests, code observations, and agent memory state before passing them to the execution loop.
 - **Important technical observations**: Using Pydantic enables bidirectional safety: validating LLM tool calls coming into the agent, and generating accurate OpenAI-compatible function calling schemas going out to the model.
 
 ### 6. Automated Testing Framework with Pytest
 - **What it means**: An idiomatic, extensible Python testing framework supporting simple assertions, test discovery, fixtures, and parameterized testing without the boilerplate of standard `unittest`.
 - **Why it is needed in RepoSherpa**: Building an autonomous agent loop and code parsing pipeline requires rigorous regression testing. Every state transition, tool execution guard, context truncation logic, and AST query must be testable deterministically without calling expensive live LLM endpoints.
 - **How it works internally**: Pytest traverses project folders matching `test_*.py` or `*_test.py` files, rewrites assert statements using AST introspection to provide detailed inspection of failed assertions, and uses dependency injection for fixtures.
-- **How we plan to implement it**: `backend/tests/` will house unit tests for the agent state machine, tool executors, and repository parsing modules, executed via the virtual environment's `pytest` runner.
+- **How we plan to implement it**: `backend/tests/` houses unit tests for the agent state machine, tool executors, and repository parsing modules, executed via the virtual environment's `pytest` runner.
 - **Important technical observations**: Keeping Pytest installed early ensures that test-driven development can be practiced as soon as we implement `state.py` and `controller.py`.
 
 ### 7. Minimalist Dependency Scaffolding (Just-In-Time Dependencies)
 - **What it means**: The discipline of only installing packages when an immediate, verified architectural need exists, rather than importing broad, speculative frameworks upfront.
 - **Why it is needed in RepoSherpa**: Prematurely adding libraries like LangChain, LangGraph, ChromaDB, or heavy vector engines introduces massive dependency graphs (often 100+ transitive packages), slows environment builds, obfuscates execution tracing, and commits the project to framework opinions before the fundamental agent mechanics are mastered.
-- **How we implemented it**: Restricted Phase 1, Step 1 dependencies to only three packages: `python-dotenv`, `pydantic`, and `pytest`.
+- **How we implemented it**: Restricted Phase 1 dependencies to only three packages: `python-dotenv`, `pydantic`, and `pytest`.
 - **Important technical observations**: Fewer dependencies mean faster CI/CD runs, zero unneeded binary compilations, easier debugging, and full understanding of every line of code running in the agent loop.
+
+### 8. Agent State in Autonomous Systems
+- **What it means**: The structured data snapshot tracking the ongoing investigation lifecycle, user intent, accumulated tool findings, execution logs, and current operational status.
+- **Why it is needed in RepoSherpa**: Without explicit state, an autonomous agent has no memory of what it has already explored, which tools succeeded or failed, or whether it has fulfilled the user's inquiry. It provides the single source of truth for the decision loop.
+- **How it works internally**: An in-memory Pydantic model (`AgentState`) holds session identity, the original query, dynamic observation records, tool call histories, step iteration counters, and lifecycle status (`AgentStatus`).
+- **How we implemented it**: Implemented in `backend/app/agent/state.py` using Pydantic `BaseModel` with strict typing and default factories.
+- **Important technical observations**: Agent state must remain decoupled from specific LLM vendors and tool implementations, enabling straightforward serialization, checkpointing, and testing.
+
+### 9. Factory Defaults for Mutable State Attributes (`default_factory`)
+- **What it means**: Instantiating container types (lists, dicts, sets) via callable factories rather than passing mutable literals as default values.
+- **Why it is needed in RepoSherpa**: In Python, assigning `observations: list = []` as a field default can lead to subtle cross-instance bugs where different investigation sessions inadvertently mutate and share the exact same list instance in memory.
+- **How it works internally**: Pydantic's `Field(default_factory=list)` calls `list()` freshly every time a new `AgentState` object is instantiated, guaranteeing instance isolation.
+- **How we implemented it**: Applied `Field(default_factory=list)` to `observations` and `tool_history`.
+- **Important technical observations**: Verified through unit tests that appending items to one session's observations does not alter another session's observations list.
 
 ---
 
@@ -164,6 +182,12 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **Decision**: Restrict initial installation strictly to `python-dotenv`, `pydantic`, and `pytest`.
 - **Reasoning**:
   - *Purpose-Driven Engineering*: Every dependency must justify its presence. We need environment configuration (`python-dotenv`), schema modeling for agent state (`pydantic`), and a testing suite (`pytest`). All other libraries (FastAPI, Tree-sitter, HTTP clients) will be introduced in subsequent steps when their implementations begin.
+
+### 7. Explicit Lifecycle Status via `AgentStatus` String Enum
+- **Decision**: Define agent operational status as a subclass of `(str, Enum)` with values `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`.
+- **Reasoning**:
+  - *Validation*: Rejects arbitrary string statuses at runtime.
+  - *Serialization*: Subclassing `str` ensures seamless JSON serialization and clean interoperability with FastAPI endpoints and SQLite without custom encoders.
 
 ---
 
@@ -226,6 +250,28 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - Keep dependency sets minimal; only install what is actively used in the current development step.
   - Define module responsibilities and docstrings before writing functional code.
 
+### Milestone 2: Phase 1, Step 2A — Implement Agent State Model
+- **Date**: 2026-11-04
+- **What was implemented**:
+  - Implemented `AgentStatus` enum with lifecycle values: `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`.
+  - Implemented `AgentState` Pydantic model in `backend/app/agent/state.py`.
+  - Exported `AgentState` and `AgentStatus` in `backend/app/agent/__init__.py`.
+  - Created and executed unit test suite `backend/tests/test_agent_state.py` covering model creation, field defaults, mutable list isolation, status transitions, optional final answers, and Pydantic validation.
+- **Files created or modified**:
+  - `backend/app/agent/state.py` (modified: implemented `AgentStatus` & `AgentState`)
+  - `backend/app/agent/__init__.py` (modified: exported state symbols)
+  - `backend/tests/test_agent_state.py` (created: 7 unit tests)
+  - `learning_log.md` (modified: documented state concepts, decisions, and log)
+- **How it works**:
+  - Serves as the central data structure tracking an agent investigation session.
+  - Pydantic validates required inputs (`session_id`, `repository_id`, `user_query`) and provides safe default instances for lists (`observations`, `tool_history`) via `default_factory=list`.
+- **Problems encountered**:
+  - None during implementation. Tests executed cleanly with all 7 passing.
+- **How those problems were resolved**:
+  - Executed tests using the virtual environment's pytest binary with `PYTHONPATH=backend`.
+- **Key takeaways**:
+  - Modeling the state explicitly before implementing controllers or executors ensures clear contracts and prevents mutable default reference bugs.
+
 ---
 
 ## Open Questions and Future Improvements
@@ -242,3 +288,6 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 4. **Agent State Serialization & Checkpointing**:
    - *Question*: How frequently should the agent state be persisted to SQLite during an investigation?
    - *Consideration*: Persist at the completion of each step (tool call + observation) to allow graceful recovery from network interrupts or model rate limits.
+5. **Observation Schema Specialization**:
+   - *Question*: Should observations in `AgentState` eventually be typed as dedicated Pydantic models (e.g. `ObservationRecord`) rather than `list[Any]`?
+   - *Consideration*: Keep as `list[Any]` initially to allow arbitrary tool results; introduce structured observation models in Step 3 when tools and executors are defined.
