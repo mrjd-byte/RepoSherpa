@@ -33,6 +33,7 @@ htmlcov/
 
 # Virtual Environments
 .venv/
+backend/.venv/
 venv/
 ENV/
 env/
