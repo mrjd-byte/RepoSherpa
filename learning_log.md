@@ -56,11 +56,16 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - Implemented `ToolRegistry` maintaining catalogue of tools with unique naming, lookup, and listing.
   - Enforced decoupling between tool registration and tool execution.
   - Added unit test suite `backend/tests/test_tool_registry.py` (7 tests, 100% pass rate).
-- [ ] **Phase 1, Step 3: Tool Execution & Dispatch Mechanism** *(Planned)*
-  - Implement tool invocation protocols, error handling boundaries, and structured execution observations.
-- [ ] **Phase 1, Step 4: Agent Context Management & Token Windowing** *(Planned)*
+- [x] **Phase 1, Step 2C: Implement Tool Executor** *(Completed: 2026-11-04)*
+  - Implemented `ToolExecutionResult` Pydantic model (`tool_name`, `success`, `output`, `error`).
+  - Implemented `ToolExecutor` class interacting with `ToolRegistry`.
+  - Validated arguments type (`dict`) and inspected callable signatures using `inspect.signature`.
+  - Enforced rejection of unknown tools, missing required arguments, and unexpected arguments without invocation.
+  - Isolated runtime execution errors within try/except boundary, returning structured failure results rather than crashing.
+  - Created unit test suite `backend/tests/test_tool_executor.py` (9 tests, 100% pass rate).
+- [ ] **Phase 1, Step 3: Agent Context Management & Token Windowing** *(Planned)*
   - Model context assembly, system prompts, and token budget strategies.
-- [ ] **Phase 1, Step 5: Autonomous Agent Controller Loop** *(Planned)*
+- [ ] **Phase 1, Step 4: Autonomous Agent Controller Loop** *(Planned)*
   - Implement native Python observe-orient-decide-act loop with halt condition evaluation.
 - [ ] **Milestone 2: Repository Intelligence Layer & Tree-sitter Parser** *(Planned)*
   - Multi-language AST parsing and node extraction.
@@ -114,7 +119,7 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **What it means**: A data modeling and validation library that parses standard Python type annotations at runtime to enforce strict schema boundaries, type coercion, and immutability.
 - **Why it is needed in RepoSherpa**: Autonomous agents are vulnerable to unpredictable LLM outputs (e.g., malformed JSON, missing tool parameters, unexpected type casting). Pydantic allows RepoSherpa to define strongly typed schemas for agent execution states, investigation history, and tool invocation payloads.
 - **How it works internally**: Pydantic's core is implemented in Rust (`pydantic-core`), providing microsecond-level serialization and validation performance. It parses incoming dictionaries against declared `BaseModel` attributes, automatically validating constraints and generating schema definitions (JSON Schema) that can be passed directly to LLM tool definitions.
-- **How we plan to implement it**: `backend/app/agent/state.py` and `backend/app/tools/registry.py` use Pydantic models to represent step records, tool call requests, code observations, and agent memory state before passing them to the execution loop.
+- **How we plan to implement it**: `backend/app/agent/state.py`, `backend/app/tools/registry.py`, and `backend/app/tools/executor.py` use Pydantic models to represent step records, tool specifications, execution results, and agent memory state before passing them to the execution loop.
 - **Important technical observations**: Using Pydantic enables bidirectional safety: validating LLM tool calls coming into the agent, and generating accurate OpenAI-compatible function calling schemas going out to the model.
 
 ### 6. Automated Testing Framework with Pytest
@@ -154,7 +159,7 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 ### 11. Decoupling Tool Registration from Tool Execution
 - **What it means**: The strict architectural boundary separating the declaration and cataloging of a tool from its runtime invocation, argument parsing, error trapping, and side-effect handling.
 - **Why it is needed in RepoSherpa**: When building prompts or selecting tools, the agent engine frequently reads tool metadata (names, schemas, descriptions). If registration or listing triggered code execution, the system could introduce unintended side effects, security holes, or network calls before the agent even decides to act.
-- **How it works internally**: The `ToolRegistry` treats `func` as an uncalled callable reference. Invocation is strictly relegated to the Agent Tool Executor (`backend/app/agent/executor.py`).
+- **How it works internally**: The `ToolRegistry` treats `func` as an uncalled callable reference. Invocation is strictly relegated to the Tool Executor (`backend/app/tools/executor.py`).
 - **How we implemented it**: Designed `ToolRegistry` methods (`register`, `get`, `list_tools`) to operate solely as dictionary lookups, confirmed via unit tests ensuring zero invocations.
 - **Important technical observations**: Allows the LLM prompt generator to inspect tool schemas across hundreds of tools without invoking or binding them prematurely.
 
@@ -164,6 +169,27 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **How it works internally**: Each `Tool` carries a `description` explaining its semantic purpose and a `parameter_schema` defining the JSON Schema for required and optional arguments.
 - **How we plan to implement it**: The LLM integration layer will iterate over `registry.list_tools()` and format each tool's name, description, and parameter_schema into the provider's exact payload structure.
 - **Important technical observations**: Precise tool descriptions are critical for autonomous agents; vague descriptions cause the LLM to choose the wrong tool or guess invalid argument shapes.
+
+### 13. Tool Execution Engine and Runtime Error Boundaries
+- **What it means**: The dedicated runtime execution component responsible for resolving, validating, and invoking tools while guaranteeing that execution failures, missing parameters, or exceptions do not crash the agent process.
+- **Why it is needed in RepoSherpa**: When an autonomous agent explores an unfamiliar repository, tool invocations will occasionally fail (e.g., syntax errors in files, unparseable ASTs, invalid paths, or missing arguments from the LLM). The executor wraps every invocation in a controlled boundary, returning a structured `ToolExecutionResult` containing error context so the agent can reason about the failure, adjust its plan, and recover.
+- **How it works internally**: Receives tool name and argument dictionary; checks `isinstance(arguments, dict)`; retrieves the tool from `ToolRegistry`; validates parameters with `inspect.signature`; invokes `tool.func(**arguments)` within try/except; wraps the return value or exception into `ToolExecutionResult`.
+- **How we implemented it**: Implemented in `backend/app/tools/executor.py` via `ToolExecutor` and `ToolExecutionResult`.
+- **Important technical observations**: Decoupling execution from the registry ensures the catalogue remains purely declarative and immutable at runtime.
+
+### 14. Dynamic Signature Validation with `inspect.signature`
+- **What it means**: Using Python's standard library `inspect` module to inspect callable parameter names, default values, and parameter kinds at runtime before invoking the function.
+- **Why it is needed in RepoSherpa**: LLMs produce dynamic tool arguments that may omit mandatory fields or include hallucinated attributes. Checking the signature allows immediate rejection of malformed requests before any underlying code executes.
+- **How it works internally**: Extracts `sig.parameters`, identifies required parameters (those without default values), allowed parameters, and verifies whether variable keywords (`**kwargs`) are accepted. Uses `sig.bind(**arguments)` to test parameter binding.
+- **How we implemented it**: `ToolExecutor.execute()` parses `sig.parameters`, checks missing required parameters and unexpected parameters, and binds arguments before calling `tool.func`.
+- **Important technical observations**: Signature validation acts as an immediate runtime barrier. Full JSON Schema validation against `parameter_schema` is planned for a subsequent milestone.
+
+### 15. Prevention of Arbitrary Code Execution (`eval`/`exec` avoidance)
+- **What it means**: Strictly refusing to evaluate dynamic strings or arbitrary Python code received from external models or user inputs.
+- **Why it is needed in RepoSherpa**: An autonomous agent with arbitrary code execution capabilities poses severe security and stability risks (accidental deletions, shell injection, infinite loops).
+- **How it works internally**: The executor exclusively invokes pre-registered Python callables retrieved from `ToolRegistry` by exact string matching. No `eval()`, `exec()`, or dynamic imports are permitted.
+- **How we implemented it**: Unknown tool names are rejected immediately, and execution is strictly limited to `tool.func(**arguments)`.
+- **Important technical observations**: Hardening the execution boundary early prevents vulnerabilities as more complex AST and filesystem tools are added.
 
 ---
 
@@ -216,10 +242,16 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - *Serialization*: Subclassing `str` ensures seamless JSON serialization and clean interoperability with FastAPI endpoints and SQLite without custom encoders.
 
 ### 8. Dedicated Passive Tool Registry without Execution Logic
-- **Decision**: Keep `ToolRegistry` purely as an in-memory catalogue of `Tool` objects, strictly delegating execution to the `AgentExecutor`.
+- **Decision**: Keep `ToolRegistry` purely as an in-memory catalogue of `Tool` objects, strictly delegating execution to the `ToolExecutor`.
 - **Reasoning**:
   - *Single Responsibility Principle*: The registry only tracks availability, uniqueness, and schemas. Error boundaries, timeouts, and observation capture belong in the execution layer.
   - *Safe Inspection*: Enables prompt builders and API layers to introspect tools and schemas without running arbitrary code.
+
+### 9. Two-Phase Signature & Type Validation with Structured Failure Feedback
+- **Decision**: Implement argument validation via dictionary type verification and `inspect.signature` introspection, returning structured `ToolExecutionResult(success=False, error=...)` instead of raising unhandled exceptions.
+- **Reasoning**:
+  - *Agent Loop Resilience*: Protects the agent loop from crashing on malformed LLM outputs while giving the model explicit error text to correct its arguments in the subsequent step.
+  - *Current Scope*: Python callable signature validation is fully implemented. Full JSON Schema validation against `parameter_schema` is explicitly deferred to when LLM integration is introduced.
 
 ---
 
@@ -327,6 +359,29 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **Key takeaways**:
   - Separating tool declaration (the registry) from tool dispatch/execution (the executor) keeps the catalog passive, safe, and testable in isolation.
 
+### Milestone 4: Phase 1, Step 2C — Implement Tool Executor
+- **Date**: 2026-11-04
+- **What was implemented**:
+  - Implemented `ToolExecutionResult` Pydantic model (`tool_name`, `success`, `output`, `error`) in `backend/app/tools/executor.py`.
+  - Implemented `ToolExecutor` class with `execute(tool_name, arguments)` method.
+  - Signature validation with `inspect.signature` checking parameter bounds, required arguments, and unexpected inputs before invocation.
+  - Enforced runtime isolation: catches any exceptions thrown by tool callables, returning a structured failure result instead of allowing the application to crash.
+  - Exported `ToolExecutionResult` and `ToolExecutor` in `backend/app/tools/__init__.py`.
+  - Created unit test suite `backend/tests/test_tool_executor.py` (9 tests, all passing; 23 total passing project tests).
+- **Files created or modified**:
+  - `backend/app/tools/executor.py` (created)
+  - `backend/app/tools/__init__.py` (modified: exported `ToolExecutionResult` and `ToolExecutor`)
+  - `backend/tests/test_tool_executor.py` (created)
+  - `learning_log.md` (modified: documented executor concepts, decisions, and log)
+- **How it works**:
+  - Accepts tool name and argument dictionary, retrieves the tool from the registry, validates signature parameters, invokes the function safely, and packages the result into `ToolExecutionResult`.
+- **Problems encountered**:
+  - None.
+- **How those problems were resolved**:
+  - Validated all 9 test scenarios with 100% pass rate.
+- **Key takeaways**:
+  - Encapsulating execution errors into typed result models provides the autonomous agent loop with the resilience needed to self-correct during exploration.
+
 ---
 
 ## Open Questions and Future Improvements
@@ -343,6 +398,6 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 4. **Agent State Serialization & Checkpointing**:
    - *Question*: How frequently should the agent state be persisted to SQLite during an investigation?
    - *Consideration*: Persist at the completion of each step (tool call + observation) to allow graceful recovery from network interrupts or model rate limits.
-5. **Observation Schema Specialization**:
-   - *Question*: Should observations in `AgentState` eventually be typed as dedicated Pydantic models (e.g. `ObservationRecord`) rather than `list[Any]`?
-   - *Consideration*: Keep as `list[Any]` initially to allow arbitrary tool results; introduce structured observation models in Step 3 when tools and executors are defined.
+5. **Full JSON Schema Validation**:
+   - *Question*: When and how should full JSON Schema validation (checking types, patterns, nested structures) be applied to tool arguments?
+   - *Consideration*: Introduce full JSON Schema validation when integrating external LLM function call responses in Milestone 3, building upon the existing signature validation foundation.
