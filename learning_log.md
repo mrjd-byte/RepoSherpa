@@ -68,14 +68,18 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - Configured `backend/.env.example` with `GEMINI_API_KEY` and `GEMINI_MODEL=gemini-3.8-flash`.
   - Implemented `GeminiClient` in `backend/app/llm/client.py` with normalized `GeminiResponse` output.
   - Provided separate live connection test in `backend/scripts/test_gemini_connection.py`.
-  - Created unit test suite `backend/tests/test_gemini_client.py` using mocking (9 tests, 100% pass rate; 32 total project tests).
-- [ ] **Phase 1, Step 3B: Gemini Manual Function Calling & Schema Generation** *(Planned)*
-  - Format ToolRegistry schemas into Gemini tool definitions.
-  - Handle manual function call response parsing without automatic SDK execution.
+  - Created unit test suite `backend/tests/test_gemini_client.py` using mocking (9 tests, 100% pass rate).
+- [x] **Phase 1, Step 3B: Gemini Manual Function Calling Interface** *(Completed: 2026-11-05)*
+  - Implemented `convert_tool_to_gemini_declaration` converting RepoSherpa `Tool` objects into `types.FunctionDeclaration`.
+  - Enforced critical boundary: tool callables (`tool.func`) are NEVER passed to Gemini; only `name`, `description`, and `parameter_schema` are sent.
+  - Implemented `FunctionCallRequest` Pydantic model capturing function name, arguments dict, and call ID.
+  - Extended `GeminiClient` with `generate_with_tools(prompt, tools)`.
+  - Normalized responses into `GeminiResponse` with `function_calls` list and `raw_response` preserved for future multi-turn history.
+  - Created unit test suite `backend/tests/test_gemini_function_calling.py` (12 tests, 100% pass rate; 44 total project tests).
 - [ ] **Phase 1, Step 4: Agent Context Management & Token Windowing** *(Planned)*
   - Model context assembly, system prompts, and token budget strategies.
 - [ ] **Phase 1, Step 5: Autonomous Agent Controller Loop** *(Planned)*
-  - Implement native Python observe-orient-decide-act loop with halt condition evaluation.
+  - Implement native Python observe-orient-decide-act loop with halt condition evaluation, linking LLM tool calls to `ToolExecutor` and `AgentState`.
 - [ ] **Milestone 2: Repository Intelligence Layer & Tree-sitter Parser** *(Planned)*
   - Multi-language AST parsing and node extraction.
   - Symbol search, function outline generation, and line-level reference extraction.
@@ -176,7 +180,7 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **What it means**: Translating Python function signatures and Pydantic parameter definitions into provider-compatible JSON Schema specifications that an LLM can parse and generate structured arguments for.
 - **Why it is needed in RepoSherpa**: Modern LLM APIs (OpenAI function calling, Anthropic tool use, Gemini tools) require tools to be declared in a specific format (`name`, `description`, `parameters: {type: 'object', properties: ...}`). The Tool Registry stores this metadata so the external LLM layer can serialize it without touching implementation code.
 - **How it works internally**: Each `Tool` carries a `description` explaining its semantic purpose and a `parameter_schema` defining the JSON Schema for required and optional arguments.
-- **How we plan to implement it**: The LLM integration layer will iterate over `registry.list_tools()` and format each tool's name, description, and parameter_schema into the provider's exact payload structure.
+- **How we plan to implement it**: The LLM integration layer iterates over tools and formats each tool's name, description, and parameter_schema into Gemini's `types.FunctionDeclaration` objects.
 - **Important technical observations**: Precise tool descriptions are critical for autonomous agents; vague descriptions cause the LLM to choose the wrong tool or guess invalid argument shapes.
 
 ### 13. Tool Execution Engine and Runtime Error Boundaries
@@ -224,16 +228,37 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 ### 19. Separation of Mocked Unit Tests and Live Connection Verification
 - **What it means**: Writing deterministic unit tests that mock external network calls, complemented by a distinct, opt-in script for verifying live connectivity.
 - **Why it is needed in RepoSherpa**: Unit tests must run fast (sub-second), offline, deterministically, and without consuming API quotas or failing on rate limits. Live connection tests, conversely, ensure that network paths, authentication tokens, and provider endpoints actually function end-to-end.
-- **How it works internally**: Pytest runs `test_gemini_client.py` using `unittest.mock.MagicMock` and `patch`. Live testing is decoupled into `backend/scripts/test_gemini_connection.py`.
-- **How we implemented it**: Created 9 mocked tests in `backend/tests/test_gemini_client.py` and a standalone CLI script in `backend/scripts/test_gemini_connection.py`.
+- **How it works internally**: Pytest runs tests using `unittest.mock.MagicMock` and `patch`. Live testing is decoupled into `backend/scripts/test_gemini_connection.py`.
+- **How we implemented it**: Created mocked test suites in `backend/tests/` and a standalone CLI script in `backend/scripts/test_gemini_connection.py`.
 - **Important technical observations**: The connection script safely checks if the API key exists before attempting calls, ensuring zero unintended failures when run unconfigured.
 
 ### 20. Manual Function Calling Protocol in Autonomous Agents
 - **What it means**: Having the LLM output structured JSON requests for tool calls, while the Python host application retains complete control over validating, approving, and executing those calls via its own `ToolExecutor`.
 - **Why it is needed in RepoSherpa**: Automatic function calling mechanisms in high-level SDKs execute functions inside the client wrapper without host oversight. RepoSherpa requires full control over step iteration budgeting, state mutation in `AgentState`, security checks, and AST logging.
-- **How it works internally**: The client will pass tool schemas to the model; when the model returns a tool invocation request, RepoSherpa dispatches it via `ToolExecutor` and appends the result to `AgentState.observations`.
-- **How we plan to implement it**: Implemented in upcoming Step 3B, keeping the model as a pure decision engine and our Python engine as the deterministic executor.
+- **How it works internally**: The client passes tool declarations to Gemini; when the model returns a tool invocation request, RepoSherpa captures it in `GeminiResponse.function_calls` without invoking any code.
+- **How we implemented it**: Implemented in `backend/app/llm/client.py` through `generate_with_tools()`, keeping the model as a pure decision engine and our Python engine as the deterministic executor.
 - **Important technical observations**: Never pass arbitrary Python callables to third-party SDKs for automatic execution.
+
+### 21. Function Calling vs. Automatic Function Execution
+- **What it means**: The fundamental architectural distinction between an LLM declaring intent to call a tool (function calling) versus a library or SDK automatically executing that tool on the host system (automatic execution).
+- **Why it is needed in RepoSherpa**: In codebase exploration, tool executions have consequences: reading files, allocating memory, querying ASTs. An agent must step through an explicit loop (`decide -> validate -> execute -> observe -> record`), allowing inspection, token budgeting, and step limits. Automatic SDK execution bypasses this loop and destroys auditability.
+- **How it works internally**: The client transmits only `types.FunctionDeclaration` (name, description, parameter schema) to Gemini. When Gemini returns `FunctionCall` objects, `GeminiClient` normalizes them into `FunctionCallRequest` records without invoking the callable.
+- **How we implemented it**: `GeminiClient.generate_with_tools()` only returns structured tool requests; invocation remains solely with `ToolExecutor`.
+- **Important technical observations**: Unit tests rigorously assert that tool callables are never called during model generation.
+
+### 22. Declarative Tool Schema Binding via `google.genai.types.FunctionDeclaration`
+- **What it means**: Transforming internal tool definitions into Google Gen AI's OpenAPI/JSON Schema compatible `FunctionDeclaration` objects wrapped inside `types.Tool(function_declarations=[...])`.
+- **Why it is needed in RepoSherpa**: The Gemini model requires explicit schema definitions (`parameters_json_schema`) to generate syntactically correct argument dictionaries matching tool parameters.
+- **How it works internally**: `convert_tool_to_gemini_declaration` maps `tool.name`, `tool.description`, and `tool.parameter_schema` to `types.FunctionDeclaration`. Missing, empty, or non-object schemas are explicitly rejected.
+- **How we implemented it**: Implemented in `backend/app/llm/client.py` with strict schema validation.
+- **Important technical observations**: Decoupling internal `Tool` models from SDK types keeps the codebase modular and testable without live network dependencies.
+
+### 23. Structured Function-Call Response Normalization
+- **What it means**: Normalizing diverse response shapes (text-only, single function call, multiple parallel function calls, or mixed text and calls) into a predictable container (`GeminiResponse`).
+- **Why it is needed in RepoSherpa**: Downstream components (agent controller, prompt builder, executor) need a consistent interface that cleanly indicates whether the model chose to answer in prose or request tool actions.
+- **How it works internally**: Extracts text from candidate content parts, iterates over `response.function_calls`, extracts argument dictionaries, and preserves `raw_response` for multi-turn conversational history.
+- **How we implemented it**: `GeminiResponse` contains `text`, `model`, `function_calls: list[FunctionCallRequest]`, and helper property `has_function_calls`.
+- **Important technical observations**: Preserving the raw SDK response is critical for subsequent turns, where Gemini expects the exact candidate `content` structure paired with corresponding `FunctionResponse` blocks.
 
 ---
 
@@ -308,6 +333,11 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **Reasoning**:
   - Prevents CI/CD pipelines and local test runs from requiring active network connections or valid paid API keys.
   - Avoids quota consumption or accidental credential exposure during testing.
+
+### 12. Strict Manual Execution Boundary in Gemini Client
+- **Decision**: `GeminiClient` solely transmits declarations and parses requests; it never imports or invokes `ToolExecutor` or `tool.func`.
+- **Reasoning**:
+  - Preserves the Single Responsibility Principle. LLM communication and local tool execution are independent layers. The upcoming Agent Controller will bridge them.
 
 ---
 
@@ -468,6 +498,32 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **Key takeaways**:
   - Isolating third-party LLM clients protects the core agent engine from SDK churn and maintains clean architectural boundaries.
 
+### Milestone 6: Phase 1, Step 3B — Gemini Function Calling Interface
+- **Date**: 2026-11-05
+- **What was implemented**:
+  - Implemented `convert_tool_to_gemini_declaration()` converting RepoSherpa `Tool` objects into Google Gen AI's `types.FunctionDeclaration`.
+  - Enforced strict manual execution boundaries: Python callables (`tool.func`) are never exposed or sent to Gemini.
+  - Implemented `FunctionCallRequest` Pydantic model (`name`, `arguments`, `call_id`).
+  - Extended `GeminiResponse` with `function_calls` list, `has_function_calls` property, and `raw_response` preservation.
+  - Implemented `GeminiClient.generate_with_tools()` sending declarations and normalizing text and function calls.
+  - Exported all new models in `backend/app/llm/__init__.py`.
+  - Created unit test suite `backend/tests/test_gemini_function_calling.py` covering declaration conversion, schema preservation, callable shielding, single and multiple function calls, argument dicts, error surfacing, and non-execution verification (12 tests, 100% pass rate; 44 total project tests).
+- **Files created or modified**:
+  - `backend/app/llm/client.py` (modified: added function calling interfaces)
+  - `backend/app/llm/__init__.py` (modified: exported `FunctionCallRequest`, `convert_tool_to_gemini_declaration`)
+  - `backend/tests/test_gemini_function_calling.py` (created: 12 tests)
+  - `learning_log.md` (modified)
+- **How it works**:
+  - Converts registered tools to declarative schemas without code.
+  - Requests tool calls from Gemini and parses the response without executing the callable.
+  - Leaves tool execution to the upcoming agent loop and `ToolExecutor`.
+- **Problems encountered**:
+  - Initial mock tests produced `MagicMock` instances for `.text` which failed Pydantic string validation on `GeminiResponse`.
+- **How those problems were resolved**:
+  - Hardened `GeminiClient` text extraction to inspect candidate parts first, safely falling back to empty string if `.text` is non-string or None.
+- **Key takeaways**:
+  - Keeping function call parsing completely decoupled from function execution guarantees application control and enables rich auditing of model proposals before action is taken.
+
 ---
 
 ## Open Questions and Future Improvements
@@ -487,6 +543,6 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 5. **Full JSON Schema Validation**:
    - *Question*: When and how should full JSON Schema validation (checking types, patterns, nested structures) be applied to tool arguments?
    - *Consideration*: Introduce full JSON Schema validation when integrating external LLM function call responses in Milestone 3, building upon the existing signature validation foundation.
-6. **Gemini Streaming Generation Support**:
-   - *Question*: How should token streaming be integrated into the client for real-time frontend streaming?
-   - *Consideration*: Expose an async generator `generate_text_stream()` on `GeminiClient` when building FastAPI SSE endpoints in Milestone 5.
+6. **Gemini Multi-Turn Function Response Formatting**:
+   - *Question*: How should tool observation results be fed back to Gemini for subsequent conversation turns?
+   - *Consideration*: Implement in Phase 1, Step 4 using `types.Part.from_function_response(name=..., response={"result": ...})` referencing the preserved `raw_response`.
