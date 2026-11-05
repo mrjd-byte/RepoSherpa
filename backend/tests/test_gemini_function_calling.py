@@ -326,3 +326,65 @@ def test_tool_registry_passed_directly_to_generate_with_tools():
     assert len(declarations) == 2
     names = {d.name for d in declarations}
     assert names == {"search_code", "inspect_file"}
+
+
+def test_automatic_function_calling_explicitly_disabled():
+    """Test that automatic function calling is explicitly disabled in the SDK configuration."""
+    mock_sdk = MagicMock()
+    mock_sdk.models.generate_content.return_value = MagicMock(text="Result", function_calls=None, candidates=[])
+    client = GeminiClient(api_key="mock-key", client=mock_sdk)
+
+    client.generate_with_tools("Test prompt", [create_sample_search_tool()])
+
+    call_args = mock_sdk.models.generate_content.call_args
+    assert call_args is not None
+    config = call_args.kwargs.get("config")
+    assert config is not None
+    assert config.automatic_function_calling is not None
+    assert config.automatic_function_calling.disable is True
+
+
+def test_raw_sdk_response_preserved_intact():
+    """Test that the original SDK response object is preserved untouched in GeminiResponse.raw_response."""
+    mock_sdk = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.text = "Answer"
+    mock_resp.function_calls = None
+    mock_resp.candidates = ["mock_candidate"]
+    mock_resp.usage_metadata = {"total_tokens": 42}
+    mock_sdk.models.generate_content.return_value = mock_resp
+
+    client = GeminiClient(api_key="mock-key", client=mock_sdk)
+    result = client.generate_with_tools("Test prompt", [create_sample_search_tool()])
+
+    assert result.raw_response is mock_resp
+    assert result.raw_response.candidates == ["mock_candidate"]
+    assert result.raw_response.usage_metadata == {"total_tokens": 42}
+
+
+def test_tools_sequence_validation_and_exclusion_of_strings_and_bytes():
+    """Test tools parameter sequence validation, accepting tuples and rejecting strings/bytes/non-Tools."""
+    mock_sdk = MagicMock()
+    mock_sdk.models.generate_content.return_value = MagicMock(text="Result", function_calls=None, candidates=[])
+    client = GeminiClient(api_key="mock-key", client=mock_sdk)
+
+    # Valid tuple of Tool instances
+    tool = create_sample_search_tool()
+    res = client.generate_with_tools("Test prompt", (tool,))
+    assert isinstance(res, GeminiResponse)
+
+    # Rejection of string as tools
+    with pytest.raises(TypeError, match="must be a Sequence\\[Tool\\]"):
+        client.generate_with_tools("Test prompt", "not_a_tool_sequence")
+
+    # Rejection of bytes as tools
+    with pytest.raises(TypeError, match="must be a Sequence\\[Tool\\]"):
+        client.generate_with_tools("Test prompt", b"not_a_tool_sequence")
+
+    # Rejection of sequence containing non-Tool elements
+    with pytest.raises(TypeError, match="All elements in tools sequence must be Tool instances"):
+        client.generate_with_tools("Test prompt", [tool, "not_a_tool"])  # type: ignore[list-item]
+
+    # Rejection of other invalid types (e.g., int, dict)
+    with pytest.raises(TypeError, match="must be a Sequence\\[Tool\\]"):
+        client.generate_with_tools("Test prompt", 12345)  # type: ignore[arg-type]

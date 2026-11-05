@@ -3,6 +3,7 @@
 from app.llm.client import (
     DEFAULT_GEMINI_MODEL,
     FunctionCallRequest,
+    FunctionResponseData,
     GeminiClient,
     GeminiClientError,
     GeminiConfigError,
@@ -13,6 +14,7 @@ from app.llm.client import (
 __all__ = [
     "DEFAULT_GEMINI_MODEL",
     "FunctionCallRequest",
+    "FunctionResponseData",
     "GeminiClient",
     "GeminiClientError",
     "GeminiConfigError",

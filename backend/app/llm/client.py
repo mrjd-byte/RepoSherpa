@@ -46,6 +46,24 @@ class FunctionCallRequest(BaseModel):
     call_id: str | None = Field(default=None)
 
 
+class FunctionResponseData(BaseModel):
+    """Structured container representing a function execution response for Gemini.
+
+    Attributes:
+        name: Name of the function executed.
+        response: JSON-compatible dictionary containing 'output' or 'error'.
+        call_id: Optional call ID matching the corresponding function call.
+        execution_result: Optional ToolExecutionResult for internal tracking.
+    """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    name: str
+    response: dict[str, Any]
+    call_id: str | None = Field(default=None)
+    execution_result: Any = Field(default=None)
+
+
 class GeminiResponse(BaseModel):
     """Normalized response container for text and tool generation.
 
@@ -54,6 +72,7 @@ class GeminiResponse(BaseModel):
         model: The model identifier used for generation.
         function_calls: List of structured function calls requested by the model.
         raw_response: Full SDK response preserved for future multi-turn history.
+        prompt: Original user prompt initiating or continuing the turn.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -62,6 +81,7 @@ class GeminiResponse(BaseModel):
     model: str
     function_calls: list[FunctionCallRequest] = Field(default_factory=list)
     raw_response: Any = Field(default=None)
+    prompt: str | None = Field(default=None)
 
     @property
     def has_function_calls(self) -> bool:
@@ -185,6 +205,7 @@ class GeminiClient:
                 model=self.model,
                 function_calls=[],
                 raw_response=response,
+                prompt=prompt,
             )
         except Exception as exc:
             raise GeminiClientError(
@@ -220,11 +241,16 @@ class GeminiClient:
         # 1. Resolve tools collection
         if isinstance(tools, ToolRegistry):
             tool_list = tools.list_tools()
-        elif isinstance(tools, (list, tuple)):
+        elif isinstance(tools, Sequence) and not isinstance(tools, (str, bytes)):
             tool_list = list(tools)
+            for t in tool_list:
+                if not isinstance(t, Tool):
+                    raise TypeError(
+                        f"All elements in tools sequence must be Tool instances, got {type(t).__name__}."
+                    )
         else:
             raise TypeError(
-                f"tools must be a Sequence of Tool objects or a ToolRegistry instance, got {type(tools).__name__}."
+                f"tools must be a Sequence[Tool] (excluding str/bytes) or a ToolRegistry instance, got {type(tools).__name__}."
             )
 
         if not tool_list:
@@ -233,7 +259,10 @@ class GeminiClient:
         # 2. Convert Tool instances to Gemini FunctionDeclarations (no callables exposed)
         declarations = [convert_tool_to_gemini_declaration(t) for t in tool_list]
         gemini_tool = types.Tool(function_declarations=declarations)
-        config = types.GenerateContentConfig(tools=[gemini_tool])
+        config = types.GenerateContentConfig(
+            tools=[gemini_tool],
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        )
 
         # 3. Call SDK without automatic function execution
         try:
@@ -247,7 +276,15 @@ class GeminiClient:
                 f"Gemini API error during generation with tools on model '{self.model}': {exc}"
             ) from exc
 
-        # 4. Extract text content safely from parts to avoid SDK warnings
+        return self._normalize_response(response, prompt=prompt)
+
+    def _normalize_response(
+        self,
+        response: Any,
+        prompt: str | None = None,
+    ) -> GeminiResponse:
+        """Normalize an SDK response object into a GeminiResponse container."""
+        # 1. Extract text content safely from parts to avoid SDK warnings
         text_parts: list[str] = []
         if hasattr(response, "candidates") and response.candidates:
             candidate = response.candidates[0]
@@ -267,7 +304,7 @@ class GeminiClient:
             candidate_text = getattr(response, "text", "")
             raw_text = candidate_text if isinstance(candidate_text, str) else ""
 
-        # 5. Extract function calls if present
+        # 2. Extract function calls if present
         parsed_function_calls: list[FunctionCallRequest] = []
         raw_calls = getattr(response, "function_calls", None)
         if raw_calls:
@@ -290,4 +327,153 @@ class GeminiClient:
             model=self.model,
             function_calls=parsed_function_calls,
             raw_response=response,
+            prompt=prompt,
         )
+
+    def send_function_responses(
+        self,
+        previous_response: GeminiResponse,
+        function_responses: Sequence[FunctionResponseData],
+        tools: Sequence[Tool] | ToolRegistry | None = None,
+        original_prompt: str | None = None,
+    ) -> GeminiResponse:
+        """Send tool execution responses back to Gemini in a follow-up conversation turn.
+
+        Preserves the complete multi-turn conversational context:
+        1. Original user prompt.
+        2. Original Gemini response (with function call parts from raw_response).
+        3. Function response parts submitted as the subsequent user turn.
+
+        Args:
+            previous_response: The GeminiResponse containing the function call request
+                and the preserved raw SDK response.
+            function_responses: Sequence of FunctionResponseData containing tool outputs.
+            tools: Optional tools or ToolRegistry to retain tool declarations in this turn.
+            original_prompt: Optional override for the initial user prompt. If omitted,
+                uses previous_response.prompt.
+
+        Returns:
+            GeminiResponse containing the subsequent model response.
+
+        Raises:
+            ValueError: If previous_response is invalid, prompt is empty, or function_responses is empty.
+            TypeError: If function_responses or tools are of unexpected types.
+            GeminiClientError: If an error occurs during API communication.
+        """
+        # 1. Resolve and validate prompt
+        prompt_text = original_prompt or previous_response.prompt
+        if not prompt_text or not prompt_text.strip():
+            raise ValueError(
+                "Original user prompt cannot be empty. Provide original_prompt or "
+                "ensure previous_response.prompt is set."
+            )
+
+        # 2. Extract original model content from raw_response
+        if previous_response.raw_response is None:
+            raise ValueError(
+                "previous_response.raw_response is None. Multi-turn follow-up requires "
+                "the preserved original SDK response."
+            )
+
+        model_content = None
+        raw_resp = previous_response.raw_response
+        if hasattr(raw_resp, "candidates") and raw_resp.candidates:
+            candidate = raw_resp.candidates[0]
+            if hasattr(candidate, "content") and candidate.content is not None:
+                model_content = candidate.content
+        elif isinstance(raw_resp, types.Content):
+            model_content = raw_resp
+
+        if model_content is None:
+            raise ValueError(
+                "Unable to extract model candidate content from previous_response.raw_response."
+            )
+
+        # 3. Validate and build function response parts
+        if not function_responses:
+            raise ValueError("At least one function response must be provided.")
+        if isinstance(function_responses, (str, bytes)):
+            raise TypeError(
+                f"function_responses must be a Sequence[FunctionResponseData], got {type(function_responses).__name__}."
+            )
+
+        function_parts: list[types.Part] = []
+        for fr in function_responses:
+            if isinstance(fr, FunctionResponseData):
+                fn_name = fr.name
+                fn_resp = fr.response
+                fn_call_id = fr.call_id
+            elif isinstance(fr, dict):
+                fn_name = fr.get("name")
+                fn_resp = fr.get("response", {})
+                fn_call_id = fr.get("call_id")
+            else:
+                raise TypeError(
+                    f"Expected FunctionResponseData or dict, got {type(fr).__name__}."
+                )
+
+            if not fn_name or not str(fn_name).strip():
+                raise ValueError("Function response must specify a valid function name.")
+            if not isinstance(fn_resp, dict):
+                raise ValueError(
+                    f"Function response payload for '{fn_name}' must be a dictionary, got {type(fn_resp).__name__}."
+                )
+
+            fr_obj = types.FunctionResponse(
+                name=str(fn_name).strip(),
+                response=fn_resp,
+                id=fn_call_id,
+            )
+            function_parts.append(types.Part(function_response=fr_obj))
+
+        # 4. Assemble contents
+        user_turn = types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=prompt_text.strip())],
+        )
+        tool_turn = types.Content(
+            role="user",
+            parts=function_parts,
+        )
+        contents: list[types.Content] = [user_turn, model_content, tool_turn]
+
+        # 5. Build configuration (retaining tools if supplied)
+        config_kwargs: dict[str, Any] = {
+            "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
+        }
+        if tools is not None:
+            if isinstance(tools, ToolRegistry):
+                tool_list = tools.list_tools()
+            elif isinstance(tools, Sequence) and not isinstance(tools, (str, bytes)):
+                tool_list = list(tools)
+                for t in tool_list:
+                    if not isinstance(t, Tool):
+                        raise TypeError(
+                            f"All elements in tools sequence must be Tool instances, got {type(t).__name__}."
+                        )
+            else:
+                raise TypeError(
+                    f"tools must be a Sequence[Tool] (excluding str/bytes) or a ToolRegistry instance, got {type(tools).__name__}."
+                )
+
+            if tool_list:
+                declarations = [convert_tool_to_gemini_declaration(t) for t in tool_list]
+                gemini_tool = types.Tool(function_declarations=declarations)
+                config_kwargs["tools"] = [gemini_tool]
+
+        config = types.GenerateContentConfig(**config_kwargs)
+
+        # 6. Call SDK
+        try:
+            response = self._client.models.generate_content(
+                model=self.model,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            raise GeminiClientError(
+                f"Gemini API error during follow-up generation with model '{self.model}': {exc}"
+            ) from exc
+
+        # 7. Normalize response
+        return self._normalize_response(response, prompt=prompt_text.strip())
