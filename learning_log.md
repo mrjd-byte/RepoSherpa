@@ -87,10 +87,15 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - Maintained disabled automatic function calling and retained tool declarations for subsequent turns.
   - Created unit test suite `backend/tests/test_tool_handler.py` (16 tests, 100% pass rate; 63 total project tests).
   - Created standalone offline demonstration script `backend/scripts/demo_round_trip.py`.
-- [ ] **Phase 1, Step 4: Agent Context Management & Token Windowing** *(Planned)*
+- [x] **Phase 1, Step 4: Autonomous Agent Controller Loop** *(Completed: 2026-12-02)*
+  - Implemented `AgentController` in `backend/app/agent/controller.py` coordinating `AgentState`, `GeminiClient`, `ToolRegistry`, and `ToolCallHandler` via dependency injection.
+  - Built synchronous investigation loop with configurable `max_iterations` (default 10), recording observations, structured `tool_history`, and iteration count across multi-turn rounds.
+  - Enforced termination criteria: text response completion (`COMPLETED`), maximum iterations (`FAILED`), empty model responses (`FAILED`), and unrecoverable exceptions with secret scrubbing (`FAILED`).
+  - Allowed failed tool executions to return structured error responses to Gemini so the model can recover rather than halting the investigation.
+  - Extended `GeminiResponse` and `GeminiClient.send_function_responses()` with `conversation_history` accumulation so multi-round tool calls preserve every prior user prompt, model candidate turn, and tool response turn.
+  - Created mocked unit and integration test suite `backend/tests/test_agent_controller.py` (15 tests, 100% pass rate; 78 total project tests).
+- [ ] **Phase 1, Step 5: Agent Context Management & Token Windowing** *(Planned)*
   - Model context assembly, system prompts, and token budget strategies.
-- [ ] **Phase 1, Step 5: Autonomous Agent Controller Loop** *(Planned)*
-  - Implement native Python observe-orient-decide-act loop with halt condition evaluation, linking LLM tool calls to `ToolExecutor` and `AgentState`.
 - [ ] **Milestone 2: Repository Intelligence Layer & Tree-sitter Parser** *(Planned)*
   - Multi-language AST parsing and node extraction.
   - Symbol search, function outline generation, and line-level reference extraction.
@@ -331,6 +336,29 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
 - **How we implemented it**: Built both an automated test (`test_round_trip_demonstration_mocked`) and a runnable demonstration script (`demo_round_trip.py`).
 - **Important technical observations**: Never conflate a successful mocked round trip with live API validation; both serve distinct, essential verification roles.
 
+### 32. AgentController Coordination & Dependency Injection
+- **What it means**: A dedicated orchestrator (`AgentController`) that owns the investigation lifecycle and multi-turn execution loop while delegating LLM communication (`GeminiClient`), tool metadata (`ToolRegistry`), and safe execution (`ToolCallHandler` / `ToolExecutor`) to injected dependencies.
+- **Why it is needed in RepoSherpa**: If the controller directly implemented HTTP calls or executed Python callables inline, testing would require live APIs, switching models or adding repository tools would fracture business logic, and security boundaries could be bypassed. Coordinating through dependency injection keeps every component isolated, mockable, and focused on a single responsibility.
+- **How it works internally**: `AgentController.__init__` accepts `gemini_client`, `tool_registry`, `tool_handler`, and `max_iterations` (default 10), verifying expected interfaces without instantiating hidden global singletons.
+- **How we implemented it**: Implemented in `backend/app/agent/controller.py` and exported in `backend/app/agent/__init__.py`.
+- **Important technical observations**: Duck-typed interface validation in `__init__` allows seamless injection of both production instances and `unittest.mock` test doubles.
+
+### 33. Iterative Agent Execution Loop & Termination Criteria
+- **What it means**: The explicit native Python loop (`generate_with_tools` -> inspect response -> execute tools via `ToolCallHandler` -> update `AgentState` -> `send_function_responses`) governed by deterministic halt conditions.
+- **Why it works this way in RepoSherpa**:
+  1. `create_initial_state()` creates an `AgentState` (`PENDING`), which `run()` immediately transitions to `RUNNING`.
+  2. Each tool-calling round checks `state.iteration < self.max_iterations` before dispatching tools through `ToolCallHandler.handle_tool_calls()`.
+  3. On each round, `state.iteration` increments by 1, successful tool outputs are appended to `state.observations`, and every tool call (success or failure) is recorded in `state.tool_history` (`iteration`, `tool_name`, `arguments`, `call_id`, `success`, `result`/`error`).
+  4. Termination happens explicitly when: (a) Gemini returns a non-empty text response (`COMPLETED`), (b) `max_iterations` is exhausted (`FAILED` with clear explanation and no extra tool requests), (c) Gemini returns an empty response (`FAILED`), or (d) an unrecoverable exception occurs (`FAILED` with credential-scrubbed error message).
+- **Important technical observations**: Tool-level execution failures (`ToolExecutionResult(success=False)`) are NOT treated as fatal; they are sent back to Gemini as `{"error": ...}` payloads so the model can recover with alternative queries.
+
+### 34. Multi-Round Conversation History Accumulation in `GeminiClient`
+- **What it means**: Retaining every prior turn (`user` prompt, `model` candidate `Content` with `function_call` parts, and `user` `function_response` parts) across arbitrary iterations of the agent loop.
+- **Why it is needed in RepoSherpa**: During Stage B inspection for Step 4, we found that `GeminiClient.send_function_responses()` initially assembled only `[user_turn, model_content, tool_turn]` (a single follow-up hop). In an iterative agent loop where Gemini requests Tool A, inspects its result, and then requests Tool B, failing to accumulate prior turns drops Tool A and its result from context.
+- **How it works internally**: `GeminiResponse` now includes `conversation_history: list[Any]`, populated initially by `generate_with_tools()` with `[user_turn]` and extended by each `send_function_responses()` call by appending `[model_content, tool_turn]` while keeping the exact candidate `Content` from `raw_response`.
+- **How we implemented it**: Completed directly inside `GeminiClient` in `backend/app/llm/client.py` so `AgentController` never manipulates low-level `google.genai.types` objects.
+- **Important technical observations**: Preserves 100% backwards compatibility with single-turn `send_function_responses` callers while enabling unbounded multi-round conversations.
+
 ---
 
 ## Architectural Decisions
@@ -422,6 +450,13 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - *Single Responsibility*: Keeps the agent execution layer independent from vendor-specific SDK classes.
   - *Prevents Circular Dependencies*: `ToolCallHandler` does not import SDK network classes, and `GeminiClient` does not import execution engines. Both communicate via standard Pydantic models (`FunctionCallRequest`, `FunctionResponseData`).
   - *Future-Proofing*: Facilitates swapping or adding additional LLM providers without rewriting tool execution logic.
+
+### 15. Coordinator-Only AgentController with Loop Budget & History Delegation
+- **Decision**: Keep `AgentController` strictly as a pure coordinator over injected `GeminiClient`, `ToolRegistry`, and `ToolCallHandler` instances, delegating SDK turn accumulation to `GeminiClient` and tool safety to `ToolCallHandler`.
+- **Reasoning**:
+  - *Zero SDK Leakage*: `AgentController` has no dependency on `google.genai.types`.
+  - *Deterministic Control*: Enforces `max_iterations`, state transitions (`PENDING` -> `RUNNING` -> `COMPLETED` / `FAILED`), and secret redaction cleanly in pure Python.
+  - *Composable Evolution*: Future additions (context window pruning, SQLite checkpointing, repository AST tools) can plug into the controller without rewriting the core loop.
 
 ---
 
@@ -663,6 +698,32 @@ Developers frequently encounter large, unfamiliar codebases where documentation 
   - Built `safe_json_serialize` with visited set tracking and standard type coercions, verified through targeted unit tests.
 - **Key takeaways**:
   - Keeping tool execution in `ToolExecutor` and multi-turn protocol formatting in `GeminiClient` maintains clean architectural boundaries and prevents circular imports.
+
+### Milestone 9: Phase 1, Step 4 — Agent Controller Execution Loop
+- **Date**: 2026-12-02
+- **What was implemented**:
+  - Implemented `AgentController` in `backend/app/agent/controller.py` coordinating `AgentState`, `GeminiClient`, `ToolRegistry`, and `ToolCallHandler` via constructor dependency injection.
+  - Implemented `create_initial_state()` and `run()` managing `PENDING -> RUNNING -> COMPLETED | FAILED` lifecycle transitions.
+  - Implemented the iterative multi-turn loop handling single, multiple, and sequential tool calls, recording sanitized `observations` and `tool_history`, incrementing `iteration`, and feeding tool results (including tool errors) back to Gemini.
+  - Completed `GeminiClient` multi-turn history accumulation via `GeminiResponse.conversation_history` so multi-round tool calls retain all prior turns (`user`, `model`, `user` function responses) without exposing SDK types to `AgentController`.
+  - Enforced configurable `max_iterations` (default 10), empty response handling, and unrecoverable exception recovery with secret scrubbing.
+  - Exported `AgentController` in `backend/app/agent/__init__.py`.
+  - Created comprehensive test suite `backend/tests/test_agent_controller.py` (15 mocked tests; 78 total project tests).
+- **Files created or modified**:
+  - `backend/app/agent/controller.py` (created: `AgentController`, `DEFAULT_MAX_ITERATIONS`)
+  - `backend/app/agent/__init__.py` (modified: exported `AgentController`)
+  - `backend/app/llm/client.py` (modified: added `conversation_history` accumulation on `GeminiResponse` and `send_function_responses`)
+  - `backend/tests/test_agent_controller.py` (created: 15 tests)
+  - `learning_log.md` (modified)
+- **How it works**:
+  - `run()` initializes `AgentState` (`PENDING`), sets `RUNNING`, calls `gemini_client.generate_with_tools()`, and loops while `response.has_function_calls` within `max_iterations`.
+  - Each round routes calls through `tool_handler.handle_tool_calls()`, updates `state.observations`, `state.tool_history`, and `state.iteration`, and continues via `gemini_client.send_function_responses()`.
+- **Problems encountered**:
+  - Inspecting `GeminiClient.send_function_responses()` showed it previously rebuilt only `[user_turn, model_content, tool_turn]`, which would drop earlier rounds when Gemini requested sequential tools across 2+ iterations.
+- **How those problems were resolved**:
+  - Added `conversation_history` tracking directly inside `GeminiResponse` and `GeminiClient` while preserving backwards compatibility with existing single-turn tests.
+- **Key takeaways**:
+  - Mocked unit/integration tests verify the controller's loop, boundaries, and state transitions deterministically; live Gemini API multi-turn behavior, repository scanning, Tree-sitter AST tools, SQLite persistence, context pruning, and FastAPI routes remain planned for upcoming milestones.
 
 ---
 

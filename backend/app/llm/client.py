@@ -73,6 +73,7 @@ class GeminiResponse(BaseModel):
         function_calls: List of structured function calls requested by the model.
         raw_response: Full SDK response preserved for future multi-turn history.
         prompt: Original user prompt initiating or continuing the turn.
+        conversation_history: Ordered SDK Content turns sent up through the prior turn.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -82,6 +83,7 @@ class GeminiResponse(BaseModel):
     function_calls: list[FunctionCallRequest] = Field(default_factory=list)
     raw_response: Any = Field(default=None)
     prompt: str | None = Field(default=None)
+    conversation_history: list[Any] = Field(default_factory=list)
 
     @property
     def has_function_calls(self) -> bool:
@@ -276,12 +278,21 @@ class GeminiClient:
                 f"Gemini API error during generation with tools on model '{self.model}': {exc}"
             ) from exc
 
-        return self._normalize_response(response, prompt=prompt)
+        initial_user_turn = types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=prompt.strip())],
+        )
+        return self._normalize_response(
+            response,
+            prompt=prompt,
+            conversation_history=[initial_user_turn],
+        )
 
     def _normalize_response(
         self,
         response: Any,
         prompt: str | None = None,
+        conversation_history: list[Any] | None = None,
     ) -> GeminiResponse:
         """Normalize an SDK response object into a GeminiResponse container."""
         # 1. Extract text content safely from parts to avoid SDK warnings
@@ -328,6 +339,7 @@ class GeminiClient:
             function_calls=parsed_function_calls,
             raw_response=response,
             prompt=prompt,
+            conversation_history=list(conversation_history) if conversation_history else [],
         )
 
     def send_function_responses(
@@ -426,16 +438,22 @@ class GeminiClient:
             )
             function_parts.append(types.Part(function_response=fr_obj))
 
-        # 4. Assemble contents
-        user_turn = types.Content(
-            role="user",
-            parts=[types.Part.from_text(text=prompt_text.strip())],
-        )
+        # 4. Assemble contents preserving any prior multi-turn conversation history
+        if previous_response.conversation_history:
+            contents: list[Any] = list(previous_response.conversation_history)
+        else:
+            user_turn = types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=prompt_text.strip())],
+            )
+            contents = [user_turn]
+
         tool_turn = types.Content(
             role="user",
             parts=function_parts,
         )
-        contents: list[types.Content] = [user_turn, model_content, tool_turn]
+        contents.append(model_content)
+        contents.append(tool_turn)
 
         # 5. Build configuration (retaining tools if supplied)
         config_kwargs: dict[str, Any] = {
@@ -475,5 +493,9 @@ class GeminiClient:
                 f"Gemini API error during follow-up generation with model '{self.model}': {exc}"
             ) from exc
 
-        # 7. Normalize response
-        return self._normalize_response(response, prompt=prompt_text.strip())
+        # 7. Normalize response and retain accumulated conversation history
+        return self._normalize_response(
+            response,
+            prompt=prompt_text.strip(),
+            conversation_history=contents,
+        )
